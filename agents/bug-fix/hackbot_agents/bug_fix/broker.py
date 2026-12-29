@@ -6,7 +6,7 @@ reaches us at `127.0.0.1:<port>`. The agent container itself binds no
 credentials:
 
 - Bugzilla: the `bugzilla` MCP tools over `/bugzilla/mcp` (read-only, live
-  during the run).
+  during the run), reading through `bugzilla-proxy` when the run is scoped.
 - Phabricator: the read-only `phabricator` MCP tools over `/phabricator/mcp`, so
   a follow-up run can read the revision it was called on: its metadata, the
   full comment thread, and where each inline comment sits.
@@ -17,15 +17,17 @@ credentials:
 """
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
-import uvicorn
 from agent_tools import bugzilla
 from agent_tools import phabricator as phabricator_tools
 from agent_tools.bugzilla import BugzillaContext
 from agent_tools.claude_sdk import build_sdk_server
 from agent_tools.phabricator import PhabricatorContext
 from bugzilla_client import BugzillaClient, BugzillaSettings
+from hackbot_runtime.broker import BrokerContext, run_broker
+from hackbot_runtime.bugzilla import bugzilla_client
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from phabricator_client import PhabricatorClient, PhabricatorSettings
 from phabricator_proxy import create_app as conduit_proxy
@@ -37,11 +39,7 @@ log = logging.getLogger("bugzilla-broker")
 
 
 class BrokerInputs(BaseSettings):
-    bugzilla_api_url: str
-    bugzilla_api_key: str
     phabricator: PhabricatorSettings
-    host: str = "0.0.0.0"
-    port: int = 8765
 
     model_config = SettingsConfigDict(
         extra="ignore",
@@ -59,12 +57,18 @@ def _mcp_endpoint(manager: StreamableHTTPSessionManager):
     return handler
 
 
+def _bugzilla_client() -> BugzillaClient:
+    # Temporary: drop the API key once bugzilla-proxy is deployed and every run brings
+    # a token. Decided by the token, so one without a URL fails instead of using the key.
+    if os.environ.get("BUGZILLA_PROXY_TOKEN"):
+        log.info("reading Bugzilla through the proxy")
+        return bugzilla_client()
+    log.info("reading Bugzilla directly")
+    return BugzillaClient(BugzillaSettings.from_env())
+
+
 def build_app(inputs: BrokerInputs) -> Starlette:
-    client = BugzillaClient(
-        BugzillaSettings(
-            api_url=inputs.bugzilla_api_url, api_key=inputs.bugzilla_api_key
-        )
-    )
+    client = _bugzilla_client()
     bugzilla_config = build_sdk_server(
         "bugzilla", BugzillaContext(client=client), bugzilla.TOOLS
     )
@@ -91,10 +95,8 @@ def build_app(inputs: BrokerInputs) -> Starlette:
             phabricator_manager.run(),
         ):
             log.info(
-                "broker ready on %s:%d (bugzilla + phabricator read-only, "
-                "phabricator conduit proxy)",
-                inputs.host,
-                inputs.port,
+                "broker ready (bugzilla + phabricator read-only, "
+                "phabricator conduit proxy)"
             )
             yield
 
@@ -108,15 +110,10 @@ def build_app(inputs: BrokerInputs) -> Starlette:
     )
 
 
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
+def main(ctx: BrokerContext) -> Starlette:
     inputs = BrokerInputs()
-    app = build_app(inputs)
-    uvicorn.run(app, host=inputs.host, port=inputs.port, log_config=None)
+    return build_app(inputs)
 
 
 if __name__ == "__main__":
-    main()
+    run_broker(main)
